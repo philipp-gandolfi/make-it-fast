@@ -1,0 +1,12 @@
+The documentation, case-study texts and illustrations in this repository
+(everything except code and benchmark scripts) are licensed under the
+Creative Commons Attribution 4.0 International License (CC BY 4.0).
+
+To view a copy of this license, visit
+https://creativecommons.org/licenses/by/4.0/
+
+Attribution: make-it-fast by Philipp Gandolfi and contributors,
+https://github.com/philipp-gandolfi/make-it-fast
+
+Third-party material that case studies link to or quote keeps its original
+license and attribution.
