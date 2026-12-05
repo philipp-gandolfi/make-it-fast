@@ -7,6 +7,9 @@
 //   - Otherwise the order is rejected: Reserve returns false and nothing
 //     changes.
 //   - Stock never goes below zero.
+//   - An order with no lines, a SKU twice or a quantity below one is
+//     malformed, and so is an order ID that is already stored. Reserve
+//     returns an error and writes nothing.
 //
 // They differ in how much work each order costs: round trips to the server
 // and commits.
@@ -15,7 +18,9 @@ package reserve
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
+	"math"
 	"sort"
 	"sync/atomic"
 
@@ -32,7 +37,7 @@ const (
 	// OneCall sends each order as one call to reserve_order: one round
 	// trip and one commit per order.
 	OneCall
-	// Batched lets one writer take every order that is already waiting and
+	// Batched lets a writer take every order that is already waiting and
 	// reserve them in arrival order with one call to reserve_batch: one
 	// round trip and one commit per batch.
 	Batched
@@ -54,6 +59,23 @@ func (d Design) String() string {
 // DefaultMaxBatch caps how many orders share one transaction.
 const DefaultMaxBatch = 256
 
+// warmRounds is how many orders each connection runs during warm-up. With
+// plan_cache_mode = auto, PostgreSQL plans a prepared statement afresh for
+// its first five executions before it may switch to a generic plan, so
+// warm-up goes past that.
+const warmRounds = 8
+
+// ErrMalformed marks an order that no design takes: no lines, a SKU twice,
+// a quantity below one, or an ID beyond the range of a bigint. Nothing is
+// written.
+var ErrMalformed = errors.New("reserve: malformed order")
+
+// ErrOutcomeUnknown marks an order whose fate the batched writer could not
+// settle: the connection broke while the order's batch was on its way, and
+// the writer could not reach the server again to look. The order may or may
+// not be stored; look it up by its ID.
+var ErrOutcomeUnknown = errors.New("reserve: outcome unknown")
+
 // Stats counts what a reserver did, measured at the client. Read it only
 // after Close.
 type Stats struct {
@@ -68,8 +90,13 @@ type Stats struct {
 type Reserver interface {
 	// Reserve returns true once the order's reservations are committed and
 	// false if the order was rejected without changing anything. An error
-	// means the order's outcome is unknown to the caller; with these designs
-	// nothing of it has been committed.
+	// means neither. If the server refused the order (ErrMalformed, or an
+	// ID that is already stored), nothing was written. If the connection
+	// broke, the order may or may not have been committed: that is true of
+	// any client that talks to a database over a connection, and only a
+	// lookup by order ID tells. The batched writer does that lookup itself
+	// before it answers (see batched.go); it returns ErrOutcomeUnknown only
+	// if it cannot reach the server any more.
 	Reserve(ctx context.Context, o Order) (bool, error)
 	// Close stops the reserver. Call it only after every Reserve has returned.
 	Close() error
@@ -77,16 +104,33 @@ type Reserver interface {
 	Stats() Stats
 }
 
-// New returns a reserver of the given design on db. RowByRow and OneCall use
-// db's connection pool, one connection per concurrent order; Batched uses one
-// connection for all orders.
-//
-// Before it returns, New warms up every connection it will use: it runs the
-// design's statements once inside a transaction and rolls it back. The
-// server then has the functions compiled and the statements planned, so the
-// first measured orders do not pay for that. Warm-up is not counted in Stats.
+// Config selects a design and its settings.
+type Config struct {
+	Design Design
+	// Writers is the number of batched writers, each with its own
+	// connection, all taking orders from one queue. Batched only; default 1.
+	Writers int
+	// MaxBatch caps the orders in one transaction. Batched only; default
+	// DefaultMaxBatch.
+	MaxBatch int
+}
+
+// New returns a reserver of the given design with default settings.
 func New(ctx context.Context, db *sql.DB, d Design) (Reserver, error) {
-	switch d {
+	return Open(ctx, db, Config{Design: d})
+}
+
+// Open returns a reserver on db. RowByRow and OneCall use db's connection
+// pool, one connection per concurrent order; Batched uses one connection per
+// writer.
+//
+// Before it returns, Open warms up every connection it will use: it runs
+// the design's statements warmRounds times inside a transaction and rolls
+// it back. The server then has the functions compiled and the statements
+// planned, so the first measured orders do not pay for that. Warm-up is not
+// counted in Stats.
+func Open(ctx context.Context, db *sql.DB, cfg Config) (Reserver, error) {
+	switch cfg.Design {
 	case RowByRow:
 		r, err := newRowByRow(ctx, db)
 		if err != nil {
@@ -100,10 +144,37 @@ func New(ctx context.Context, db *sql.DB, d Design) (Reserver, error) {
 		}
 		return r, warmPool(ctx, db, r.warm)
 	case Batched:
-		return newBatched(ctx, db, DefaultMaxBatch)
+		if cfg.Writers <= 0 {
+			cfg.Writers = 1
+		}
+		if cfg.MaxBatch <= 0 {
+			cfg.MaxBatch = DefaultMaxBatch
+		}
+		return newBatched(ctx, db, cfg.Writers, cfg.MaxBatch)
 	default:
-		return nil, fmt.Errorf("unknown design %v", d)
+		return nil, fmt.Errorf("unknown design %v", cfg.Design)
 	}
+}
+
+// validate refuses what no design takes as input.
+func validate(o Order) error {
+	if o.ID > math.MaxInt64 {
+		return fmt.Errorf("%w: order ID %d does not fit a bigint", ErrMalformed, o.ID)
+	}
+	if len(o.Lines) == 0 {
+		return fmt.Errorf("%w: order %d has no lines", ErrMalformed, o.ID)
+	}
+	for i, l := range o.Lines {
+		if l.Qty < 1 {
+			return fmt.Errorf("%w: order %d asks for %d units of SKU %d", ErrMalformed, o.ID, l.Qty, l.SKU)
+		}
+		for _, m := range o.Lines[:i] {
+			if m.SKU == l.SKU {
+				return fmt.Errorf("%w: order %d lists SKU %d twice", ErrMalformed, o.ID, l.SKU)
+			}
+		}
+	}
+	return nil
 }
 
 // warmPool opens every connection the pool may hold at the same time and
@@ -126,17 +197,20 @@ func warmPool(ctx context.Context, db *sql.DB, warm func(ctx context.Context, tx
 			return fmt.Errorf("warm-up: %w", err)
 		}
 		txs = append(txs, tx)
-		if err := warm(ctx, tx, warmOrder(i)); err != nil {
-			return fmt.Errorf("warm-up: %w", err)
+		for k := 0; k < warmRounds; k++ {
+			if err := warm(ctx, tx, warmOrder(i, k)); err != nil {
+				return fmt.Errorf("warm-up: %w", err)
+			}
 		}
 	}
 	return nil
 }
 
-// warmOrder is a small order on SKUs that no other warm-up order uses.
-func warmOrder(i int) Order {
+// warmOrder is round k of connection i: a small order on three SKUs that no
+// other connection uses during warm-up.
+func warmOrder(i, k int) Order {
 	base := int32(3*i + 1)
-	return Order{ID: uint64(1<<62 + i), Lines: []Line{{SKU: base, Qty: 1}, {SKU: base + 1, Qty: 1}, {SKU: base + 2, Qty: 1}}}
+	return Order{ID: uint64(1<<62 + warmRounds*i + k), Lines: []Line{{SKU: base, Qty: 1}, {SKU: base + 1, Qty: 1}, {SKU: base + 2, Qty: 1}}}
 }
 
 type counters struct {
@@ -187,6 +261,9 @@ func newRowByRow(ctx context.Context, db *sql.DB) (*rowByRow, error) {
 }
 
 func (r *rowByRow) Reserve(ctx context.Context, o Order) (bool, error) {
+	if err := validate(o); err != nil {
+		return false, err
+	}
 	// Lines in SKU order: two orders that share SKUs then lock them in the
 	// same order and cannot deadlock. A fair baseline does this.
 	lines := append([]Line(nil), o.Lines...)
@@ -276,6 +353,9 @@ func newOneCall(ctx context.Context, db *sql.DB) (*oneCall, error) {
 }
 
 func (r *oneCall) Reserve(ctx context.Context, o Order) (bool, error) {
+	if err := validate(o); err != nil {
+		return false, err
+	}
 	skus, qtys := split(o.Lines)
 	var ok bool
 	r.c.roundTrips.Add(1)

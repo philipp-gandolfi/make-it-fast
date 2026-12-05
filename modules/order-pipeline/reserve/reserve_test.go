@@ -3,7 +3,9 @@ package reserve
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"sync"
@@ -17,7 +19,16 @@ import (
 // when none is reachable, unless REQUIRE_DB=1 (as in CI).
 const defaultURL = "postgres://postgres:postgres@localhost:5432/postgres?sslmode=disable"
 
-var designs = []Design{RowByRow, OneCall, Batched}
+// configs are the setups every contract test runs against.
+var configs = []struct {
+	name string
+	cfg  Config
+}{
+	{"row-by-row", Config{Design: RowByRow}},
+	{"one-call", Config{Design: OneCall}},
+	{"batched", Config{Design: Batched}},
+	{"batched-4-writers", Config{Design: Batched, Writers: 4}},
+}
 
 // testDB returns a connection pool on a fresh schema that is dropped after
 // the test.
@@ -90,10 +101,10 @@ func count(t *testing.T, db *sql.DB, query string, args ...any) int {
 }
 
 func forEachDesign(t *testing.T, f func(t *testing.T, db *sql.DB, r Reserver)) {
-	for _, d := range designs {
-		t.Run(d.String(), func(t *testing.T) {
+	for _, c := range configs {
+		t.Run(c.name, func(t *testing.T) {
 			db := testDB(t)
-			r, err := New(context.Background(), db, d)
+			r, err := Open(context.Background(), db, c.cfg)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -103,6 +114,26 @@ func forEachDesign(t *testing.T, f func(t *testing.T, db *sql.DB, r Reserver)) {
 			}
 		})
 	}
+}
+
+// oneWriter returns a batched reserver whose single writer the test can
+// drive directly with process.
+func oneWriter(t *testing.T, db *sql.DB) (*batched, *writer) {
+	t.Helper()
+	b, err := newBatched(context.Background(), db, 1, DefaultMaxBatch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { b.Close() })
+	return b, b.writers[0]
+}
+
+func requests(orders []Order) []request {
+	reqs := make([]request, len(orders))
+	for i, o := range orders {
+		reqs[i] = request{order: o, done: make(chan result, 1)}
+	}
+	return reqs
 }
 
 func TestAcceptedOrderWritesEverything(t *testing.T) {
@@ -157,6 +188,85 @@ func TestUnknownSKUIsRejected(t *testing.T) {
 	})
 }
 
+func TestMalformedOrdersAreRefusedEverywhere(t *testing.T) {
+	// Every design refuses the same inputs with the same error, before it
+	// writes anything.
+	bad := []Order{
+		{ID: 1},
+		{ID: 2, Lines: []Line{}},
+		{ID: 3, Lines: []Line{{SKU: 1, Qty: 0}}},
+		{ID: 4, Lines: []Line{{SKU: 1, Qty: 1}, {SKU: 2, Qty: -2}}},
+		{ID: 5, Lines: []Line{{SKU: 4, Qty: 1}, {SKU: 4, Qty: 1}}},
+		{ID: 1 << 63, Lines: []Line{{SKU: 1, Qty: 1}}},
+	}
+	forEachDesign(t, func(t *testing.T, db *sql.DB, r Reserver) {
+		for _, o := range bad {
+			ok, err := r.Reserve(context.Background(), o)
+			if ok || !errors.Is(err, ErrMalformed) {
+				t.Errorf("order %+v: Reserve = %v, %v; want ErrMalformed", o, ok, err)
+			}
+		}
+		if err := Verify(context.Background(), db, nil); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestFunctionsRefuseMalformedInput(t *testing.T) {
+	// The SQL functions check their input as well, for callers that bypass
+	// the Go code; a NULL anywhere is refused, not skipped.
+	db := testDB(t)
+	for _, q := range []string{
+		`SELECT reserve_order(1, '{}'::int[], '{}'::int[])`,
+		`SELECT reserve_order(1, NULL::int[], NULL::int[])`,
+		`SELECT reserve_order(1, '{1,2}'::int[], '{1}'::int[])`,
+		`SELECT reserve_order(1, '{1,2}'::int[], '{1,NULL}'::int[])`,
+		`SELECT reserve_order(1, '{1,NULL}'::int[], '{1,1}'::int[])`,
+		`SELECT reserve_order(NULL, '{1}'::int[], '{1}'::int[])`,
+		`SELECT reserve_order(1, '{1,1}'::int[], '{1,1}'::int[])`,
+		`SELECT reserve_order(1, '{1}'::int[], '{0}'::int[])`,
+		`SELECT reserve_batch('{}'::bigint[], '{}'::int[], '{}'::int[], '{}'::int[])`,
+		`SELECT reserve_batch('{1,2}'::bigint[], '{1,2}'::int[], '{1,2}'::int[], '{1,NULL}'::int[])`,
+		`SELECT reserve_batch('{1,2}'::bigint[], '{1,2}'::int[], '{1,NULL}'::int[], '{1,1}'::int[])`,
+		`SELECT reserve_batch('{1,2}'::bigint[], '{1,NULL}'::int[], '{1,2}'::int[], '{1,1}'::int[])`,
+		`SELECT reserve_batch('{1,NULL}'::bigint[], '{1,2}'::int[], '{1,2}'::int[], '{1,1}'::int[])`,
+		`SELECT reserve_batch('{1,2}'::bigint[], '{1,1}'::int[], '{1,2}'::int[], '{1,1}'::int[])`,       // order 2 has no lines
+		`SELECT reserve_batch('{1,2}'::bigint[], '{1,3}'::int[], '{1,2}'::int[], '{1,1}'::int[])`,       // line of no order
+		`SELECT reserve_batch('{1,1}'::bigint[], '{1,2}'::int[], '{1,2}'::int[], '{1,1}'::int[])`,       // an ID twice
+		`SELECT reserve_batch('{1,2}'::bigint[], '{1,1,2}'::int[], '{3,3,4}'::int[], '{1,1,1}'::int[])`, // a SKU twice in one order
+		`SELECT reserve_batch('{1,2}'::bigint[], '{1,2}'::int[], '{1,2}'::int[], '{1,0}'::int[])`,
+		`SELECT reserve_batch('{1}'::bigint[], '{1,1}'::int[], '{1,2}'::int[], '{1}'::int[])`,
+	} {
+		var out string
+		if err := db.QueryRow(q).Scan(&out); err == nil {
+			t.Errorf("%s returned %s; want an error", q, out)
+		}
+	}
+	if err := Verify(context.Background(), db, nil); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDuplicateIDIsRefused(t *testing.T) {
+	forEachDesign(t, func(t *testing.T, db *sql.DB, r Reserver) {
+		ctx := context.Background()
+		o := MakeOrder(11)
+		if ok, err := r.Reserve(ctx, o); err != nil || !ok {
+			t.Fatalf("first Reserve = %v, %v", ok, err)
+		}
+		if ok, err := r.Reserve(ctx, o); err == nil || ok {
+			t.Fatalf("second Reserve = %v, %v; want an error", ok, err)
+		}
+		other := Order{ID: o.ID, Lines: []Line{{SKU: 77, Qty: 1}}}
+		if ok, err := r.Reserve(ctx, other); err == nil || ok {
+			t.Fatalf("Reserve of another order with the same ID = %v, %v; want an error", ok, err)
+		}
+		if err := Verify(ctx, db, []Order{o}); err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
 func TestMalformedOrderFailsAlone(t *testing.T) {
 	forEachDesign(t, func(t *testing.T, db *sql.DB, r Reserver) {
 		ctx := context.Background()
@@ -189,38 +299,188 @@ func TestMalformedOrderFailsAlone(t *testing.T) {
 	})
 }
 
-func TestBatchFallbackIsolatesTheBadOrder(t *testing.T) {
-	// Drive one batch directly, so the bad order is certainly in it.
+func TestRefusedBatchFallsBackOrderByOrder(t *testing.T) {
+	// One batch, driven directly, holds a malformed order and one whose ID is
+	// already stored. The server refuses the whole call; the writer then
+	// decides each order alone, and only the two bad ones fail.
 	db := testDB(t)
-	r, err := newBatched(context.Background(), db, DefaultMaxBatch)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer r.Close()
+	_, w := oneWriter(t, db)
+	stored := MakeOrder(2)
+	w.process(requests([]Order{stored}))
 	orders := []Order{
 		MakeOrder(1),
-		{ID: 2, Lines: []Line{{SKU: 8, Qty: 1}, {SKU: 8, Qty: 2}}},
-		MakeOrder(3),
+		{ID: 3, Lines: []Line{{SKU: 8, Qty: 1}, {SKU: 8, Qty: 2}}}, // same SKU twice
+		stored, // ID already stored
+		MakeOrder(4),
 	}
-	reqs := make([]request, len(orders))
-	for i, o := range orders {
-		reqs[i] = request{order: o, done: make(chan result, 1)}
-	}
-	r.process(reqs)
-	var accepted []Order
+	reqs := requests(orders)
+	w.process(reqs)
+	accepted := []Order{stored}
 	for i, q := range reqs {
 		res := <-q.done
 		switch {
-		case i == 1 && res.err == nil:
-			t.Fatal("the bad order did not fail")
-		case i != 1 && res.err != nil:
-			t.Fatalf("order %d failed with the bad one: %v", orders[i].ID, res.err)
-		case i != 1 && res.accepted:
+		case (i == 1 || i == 2) && res.err == nil:
+			t.Fatalf("bad order %d did not fail", orders[i].ID)
+		case i != 1 && i != 2 && res.err != nil:
+			t.Fatalf("order %d failed with the bad ones: %v", orders[i].ID, res.err)
+		case i != 1 && i != 2 && res.accepted:
 			accepted = append(accepted, orders[i])
 		}
 	}
 	if err := Verify(context.Background(), db, accepted); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestLostConnectionIsResolvedWithoutReservingTwice(t *testing.T) {
+	// The connection breaks while a batch is on its way: after the server
+	// committed it, or before the server saw it. Either way every order
+	// gets one answer that matches the database, nothing is reserved twice,
+	// and the old server session is gone.
+	for _, committed := range []bool{true, false} {
+		t.Run(fmt.Sprintf("committed=%v", committed), func(t *testing.T) {
+			db := testDB(t)
+			_, w := oneWriter(t, db)
+			oldPID := w.self.pid
+			calls := 0
+			w.hook = func(send func() ([]bool, error)) ([]bool, error) {
+				calls++
+				if calls == 1 {
+					if committed {
+						if _, err := send(); err != nil {
+							return nil, err
+						}
+					}
+					return nil, io.ErrUnexpectedEOF
+				}
+				return send()
+			}
+			orders := []Order{
+				MakeOrder(1), MakeOrder(2),
+				{ID: 3, Lines: []Line{{SKU: 9, Qty: 1}, {SKU: CatalogSize, Qty: 1}}}, // out of stock
+				MakeOrder(4),
+			}
+			reqs := requests(orders)
+			w.process(reqs)
+			var accepted []Order
+			for i, q := range reqs {
+				res := <-q.done
+				if res.err != nil {
+					t.Fatalf("order %d: %v", orders[i].ID, res.err)
+				}
+				if res.accepted != ExpectAccepted(orders[i]) {
+					t.Fatalf("order %d: accepted=%v, want %v", orders[i].ID, res.accepted, ExpectAccepted(orders[i]))
+				}
+				if res.accepted {
+					accepted = append(accepted, orders[i])
+				}
+			}
+			if err := Verify(context.Background(), db, accepted); err != nil {
+				t.Fatal(err)
+			}
+			if n := count(t, db, `SELECT count(*) FROM pg_stat_activity WHERE pid = $1`, oldPID); n != 0 {
+				t.Fatalf("the old server session %d is still there", oldPID)
+			}
+			// The writer goes on with its new connection.
+			next := requests([]Order{MakeOrder(5)})
+			w.process(next)
+			if res := <-next[0].done; res.err != nil || !res.accepted {
+				t.Fatalf("next batch: %+v", res)
+			}
+		})
+	}
+}
+
+func TestResumeWaitsForAnAttemptStillInFlight(t *testing.T) {
+	// A first attempt holds the order's rows in an open transaction. The
+	// retry in resume mode must wait for it, then answer from its outcome:
+	// accepted without writing again if it committed, reserved anew if it
+	// rolled back.
+	db := testDB(t)
+	ctx := context.Background()
+	var accepted []Order
+	for i, commit := range []bool{true, false} {
+		o := Order{ID: uint64(20 + i), Lines: []Line{{SKU: int32(40 + 2*i), Qty: 2}, {SKU: int32(41 + 2*i), Qty: 1}}}
+		skus, qtys := split(o.Lines)
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var ok bool
+		if err := tx.QueryRow(`SELECT reserve_order($1, $2::int[], $3::int[])`, int64(o.ID), pq.Array(skus), pq.Array(qtys)).Scan(&ok); err != nil || !ok {
+			t.Fatalf("first attempt: %v, %v", ok, err)
+		}
+		done := make(chan result, 1)
+		go func() {
+			var ok bool
+			err := db.QueryRow(`SELECT reserve_order($1, $2::int[], $3::int[], true)`, int64(o.ID), pq.Array(skus), pq.Array(qtys)).Scan(&ok)
+			done <- result{ok, err}
+		}()
+		select {
+		case res := <-done:
+			t.Fatalf("the retry did not wait: %+v", res)
+		case <-time.After(300 * time.Millisecond):
+		}
+		if commit {
+			err = tx.Commit()
+		} else {
+			err = tx.Rollback()
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res := <-done; res.err != nil || !res.accepted {
+			t.Fatalf("commit=%v: retry = %+v; want accepted", commit, res)
+		}
+		accepted = append(accepted, o)
+	}
+	if err := Verify(ctx, db, accepted); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestResumeRefusesAnotherOrderWithTheSameID(t *testing.T) {
+	db := testDB(t)
+	stored := Order{ID: 5, Lines: []Line{{SKU: 1, Qty: 1}}}
+	var ok bool
+	if err := db.QueryRow(`SELECT reserve_order(5, '{1}'::int[], '{1}'::int[])`).Scan(&ok); err != nil || !ok {
+		t.Fatalf("store: %v, %v", ok, err)
+	}
+	for _, q := range []string{
+		`SELECT reserve_order(5, '{2}'::int[], '{1}'::int[], true)`,
+		`SELECT reserve_order(5, '{1}'::int[], '{2}'::int[], true)`,
+		`SELECT reserve_order(5, '{1,2}'::int[], '{1,1}'::int[], true)`,
+	} {
+		if err := db.QueryRow(q).Scan(&ok); err == nil {
+			t.Errorf("%s = %v; want an error", q, ok)
+		}
+	}
+	if err := db.QueryRow(`SELECT reserve_order(5, '{1}'::int[], '{1}'::int[], true)`).Scan(&ok); err != nil || !ok {
+		t.Fatalf("resume of the stored order = %v, %v; want accepted", ok, err)
+	}
+	if err := Verify(context.Background(), db, []Order{stored}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestVerifyNoticesMissingStockRows(t *testing.T) {
+	db := testDB(t)
+	ctx := context.Background()
+	if _, err := db.Exec(`DELETE FROM stock WHERE sku = 5`); err != nil {
+		t.Fatal(err)
+	}
+	if err := Verify(ctx, db, nil); err == nil {
+		t.Fatal("Verify missed a deleted stock row")
+	}
+	db = testDB(t)
+	if _, err := db.Exec(`INSERT INTO orders VALUES (1, 1)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO reservation VALUES (1, $1, 1)`, CatalogSize+7); err != nil {
+		t.Fatal(err)
+	}
+	if err := Verify(ctx, db, []Order{{ID: 1, Lines: []Line{{SKU: CatalogSize + 7, Qty: 1}}}}); err == nil {
+		t.Fatal("Verify missed a reservation for a SKU without a stock row")
 	}
 }
 
@@ -404,12 +664,13 @@ func TestWorkloadIsDeterministicAndValid(t *testing.T) {
 		if len(o.Lines) < 1 || len(o.Lines) > MaxLines {
 			t.Fatalf("order %d has %d lines", id, len(o.Lines))
 		}
-		seen := map[int32]bool{}
+		if err := validate(o); err != nil {
+			t.Fatal(err)
+		}
 		for _, l := range o.Lines {
-			if l.SKU < 1 || l.SKU > CatalogSize || l.Qty < 1 || l.Qty > 3 || seen[l.SKU] {
+			if l.SKU < 1 || l.SKU > CatalogSize || l.Qty > 3 {
 				t.Fatalf("order %d has a bad line %+v", id, l)
 			}
-			seen[l.SKU] = true
 		}
 		if fmt.Sprint(o) != fmt.Sprint(MakeOrder(id)) {
 			t.Fatalf("order %d is not deterministic", id)
@@ -427,7 +688,9 @@ func TestWorkloadIsDeterministicAndValid(t *testing.T) {
 func TestBatchMatchesOrderByOrder(t *testing.T) {
 	// reserve_batch must decide every batch exactly as reserve_order would,
 	// called once per order in the same order: with plenty of stock (the
-	// set-based path) and with scarce stock (the fallback).
+	// set-based path) and with scarce stock (the fallback). Every flag, the
+	// whole stock table and every order and reservation row, column by
+	// column, must match.
 	db := testDB(t)
 	ctx := context.Background()
 	rng := uint64(12345)
@@ -438,8 +701,7 @@ func TestBatchMatchesOrderByOrder(t *testing.T) {
 		return rng % n
 	}
 	type outcome struct {
-		flags string
-		stock string
+		flags, stock, orders, reservations string
 	}
 	run := func(batch bool, orders []Order, stock map[int32]int32) outcome {
 		tx, err := db.BeginTx(ctx, nil)
@@ -479,16 +741,17 @@ func TestBatchMatchesOrderByOrder(t *testing.T) {
 				flags = append(flags, ok)
 			}
 		}
-		var snapshot string
-		if err := tx.QueryRow(`SELECT string_agg(sku || ':' || available, ',' ORDER BY sku) FROM stock WHERE sku <= 12 OR sku > $1`,
-			CatalogSize-OutOfStock).Scan(&snapshot); err != nil {
+		out := outcome{flags: fmt.Sprint(flags)}
+		if err := tx.QueryRow(`SELECT md5(string_agg(sku || ':' || available, ',' ORDER BY sku)) FROM stock`).Scan(&out.stock); err != nil {
 			t.Fatal(err)
 		}
-		var rows int
-		if err := tx.QueryRow(`SELECT (SELECT count(*) FROM reservation) * 1000 + (SELECT count(*) FROM orders)`).Scan(&rows); err != nil {
+		if err := tx.QueryRow(`SELECT coalesce(string_agg(order_id || ':' || lines, ',' ORDER BY order_id), '') FROM orders`).Scan(&out.orders); err != nil {
 			t.Fatal(err)
 		}
-		return outcome{fmt.Sprint(flags), fmt.Sprintf("%s rows=%d", snapshot, rows)}
+		if err := tx.QueryRow(`SELECT coalesce(string_agg(order_id || '/' || sku || ':' || qty, ',' ORDER BY order_id, sku), '') FROM reservation`).Scan(&out.reservations); err != nil {
+			t.Fatal(err)
+		}
+		return out
 	}
 	for c := 0; c < 300; c++ {
 		scarce := c%2 == 0
