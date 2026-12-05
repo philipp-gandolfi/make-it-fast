@@ -4,8 +4,8 @@
 //
 //	go run ./cmd/bench -profile quick
 //
-// Profiles: verify (seconds, used by CI), quick (about four minutes) and
-// full (the reference run, about half an hour).
+// Profiles: verify (seconds, used by CI), quick (about two minutes) and
+// full (the reference run, about 25 minutes).
 //
 // The server is read from -dsn, else from PGURL. The benchmark works in its
 // own schema, which it creates at the start and drops at the end.
@@ -113,7 +113,7 @@ type profile struct {
 var profiles = map[string]profile{
 	"verify": {Seconds: 1 * time.Second, Clients: 16, Light: 50, Pairs: 1},
 	"quick":  {Seconds: 4 * time.Second, Clients: 64, Light: 100, Pairs: 1, Rates: []float64{1000, 2000}, RatePairs: 1, SweepReps: 1},
-	"full":   {Seconds: 10 * time.Second, Clients: 64, Light: 100, Pairs: 7, Rates: []float64{1000, 2000}, RatePairs: 3, SweepReps: 3},
+	"full":   {Seconds: 10 * time.Second, Clients: 64, Light: 100, Pairs: 7, Rates: []float64{1000, 2000}, RatePairs: 7, SweepReps: 3},
 }
 
 func plan(p profile) []section {

@@ -14,25 +14,26 @@ type metric struct {
 	format func(float64) string
 	higher bool // true if a higher value is better
 	factor bool // report the change as a factor instead of a percentage
+	info   bool // describes the run; neither value is better
 }
 
 var (
-	mThroughput = metric{"Orders decided per second", func(r runResult) float64 { return r.OrdersPerSec }, fmtCount, true, true}
-	mP50        = metric{"Latency p50", func(r runResult) float64 { return r.P50Micros }, fmtLatency, false, false}
-	mP99        = metric{"Latency p99", func(r runResult) float64 { return r.P99Micros }, fmtLatency, false, false}
-	mRoundTrips = metric{"Round trips per order", func(r runResult) float64 { return r.RoundTrips }, fmtDecimal, false, false}
-	mTx         = metric{"Transactions per 1,000 orders", func(r runResult) float64 { return r.TxPer1k }, fmtDecimal, false, false}
-	mOrdersTx   = metric{"Orders per transaction, mean", func(r runResult) float64 { return r.OrdersPerTx }, fmtDecimal, true, true}
-	mMaxBatch   = metric{"Orders per transaction, most", func(r runResult) float64 { return float64(r.MaxBatch) }, fmtCount, true, true}
-	mWALSyncs   = metric{"WAL syncs per 1,000 orders", func(r runResult) float64 { return r.WALSyncsPer1k }, fmtDecimal, false, false}
-	mWALBytes   = metric{"WAL bytes per order", func(r runResult) float64 { return r.WALBytesPerOrd }, fmtCount, false, false}
-	mWALFPI     = metric{"… of which page images", func(r runResult) float64 { return r.WALPageImagePerOrd }, fmtCount, false, false}
-	mRowLocks   = metric{"Row-lock records per order", func(r runResult) float64 { return r.WALRowLocksPerOrd }, fmtDecimal, false, false}
-	mCPU        = metric{"Machine CPU time per 1,000 orders", func(r runResult) float64 { return r.CPUMsPer1k }, fmtMillis, false, false}
-	mClientCPU  = metric{"… of which the benchmark process", func(r runResult) float64 { return r.ClientCPUMsPer1k }, fmtMillis, false, false}
-	mServerCPU  = metric{"… of which the server sessions", func(r runResult) float64 { return r.ServerCPUMsPer1k }, fmtMillis, false, false}
-	mMachineUse = metric{"Machine CPU busy, CPUs", func(r runResult) float64 { return r.MachineCPUPerSec }, fmtCPUs, false, false}
-	mServerUse  = metric{"Server sessions busy, CPUs", func(r runResult) float64 { return r.ServerCPUPerSec }, fmtCPUs, false, false}
+	mThroughput = metric{"Orders decided per second", func(r runResult) float64 { return r.OrdersPerSec }, fmtCount, true, true, false}
+	mP50        = metric{"Latency p50", func(r runResult) float64 { return r.P50Micros }, fmtLatency, false, false, false}
+	mP99        = metric{"Latency p99", func(r runResult) float64 { return r.P99Micros }, fmtLatency, false, false, false}
+	mRoundTrips = metric{"Round trips per order", func(r runResult) float64 { return r.RoundTrips }, fmtDecimal, false, false, false}
+	mTx         = metric{"Transactions per 1,000 orders", func(r runResult) float64 { return r.TxPer1k }, fmtDecimal, false, false, false}
+	mOrdersTx   = metric{"Orders per transaction, mean", func(r runResult) float64 { return r.OrdersPerTx }, fmtDecimal, true, true, true}
+	mMaxBatch   = metric{"Orders per transaction, most", func(r runResult) float64 { return float64(r.MaxBatch) }, fmtCount, true, true, true}
+	mWALSyncs   = metric{"WAL syncs per 1,000 orders", func(r runResult) float64 { return r.WALSyncsPer1k }, fmtDecimal, false, false, false}
+	mWALBytes   = metric{"WAL bytes per order", func(r runResult) float64 { return r.WALBytesPerOrd }, fmtCount, false, false, false}
+	mWALFPI     = metric{"… of which page images", func(r runResult) float64 { return r.WALPageImagePerOrd }, fmtCount, false, false, false}
+	mRowLocks   = metric{"Row-lock records per order", func(r runResult) float64 { return r.WALRowLocksPerOrd }, fmtDecimal, false, true, false}
+	mCPU        = metric{"Machine CPU time per 1,000 orders", func(r runResult) float64 { return r.CPUMsPer1k }, fmtMillis, false, false, false}
+	mClientCPU  = metric{"… of which the benchmark process", func(r runResult) float64 { return r.ClientCPUMsPer1k }, fmtMillis, false, false, false}
+	mServerCPU  = metric{"… of which the server sessions", func(r runResult) float64 { return r.ServerCPUMsPer1k }, fmtMillis, false, false, false}
+	mMachineUse = metric{"Machine CPU busy, CPUs", func(r runResult) float64 { return r.MachineCPUPerSec }, fmtCPUs, false, false, true}
+	mServerUse  = metric{"Server sessions busy, CPUs", func(r runResult) float64 { return r.ServerCPUPerSec }, fmtCPUs, false, false, true}
 )
 
 func rowsFor(sc scenario) []metric {
@@ -87,7 +88,7 @@ func summarize(rep report) string {
 	for _, n := range env.Notes {
 		fmt.Fprintf(&b, "- %s\n", n)
 	}
-	b.WriteString("- Paired sections: before and after run in pairs, the order alternating. Cells show the median with the range across runs; Change is the median of the changes within each pair, with their range; Better counts the pairs in which after beat before.\n")
+	b.WriteString("- Paired sections: before and after run in pairs, the order alternating. Cells show the median with the range across runs; Change is the median of the changes within each pair, with their range; Better counts the pairs in which after beat before (– for rows that only describe the run).\n")
 	b.WriteString("- Every run is verified against the database.\n")
 
 	for _, sec := range rep.Sections {
@@ -287,7 +288,7 @@ func paired(before, after []runResult, m metric) (change, better string) {
 	if len(changes) > 1 {
 		change = fmt.Sprintf("%s (%s to %s)", f(med), f(lo), f(hi))
 	}
-	if ties == len(changes) {
+	if ties == len(changes) || m.info {
 		return change, "–"
 	}
 	return change, fmt.Sprintf("%d/%d", wins, len(changes))
