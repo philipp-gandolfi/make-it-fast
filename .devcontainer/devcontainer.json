@@ -1,7 +1,11 @@
 {
   "name": "make-it-fast",
   "image": "mcr.microsoft.com/devcontainers/go:1.26",
-  "postCreateCommand": "command -v make >/dev/null || (sudo apt-get update && sudo apt-get install -y make)",
+  "postCreateCommand": "bash .devcontainer/setup.sh",
+  "postStartCommand": "sudo service postgresql start",
+  "containerEnv": {
+    "PGURL": "postgres://postgres:postgres@localhost:5432/postgres?sslmode=disable"
+  },
   "customizations": {
     "codespaces": {
       "openFiles": [
