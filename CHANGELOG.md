@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.2.0 — 2026-12-05
 
 - **Order Pipeline module.** Three designs for reserving stock in PostgreSQL under one contract: row by row (one statement per line), one call per order (PL/pgSQL) and batched (one writer, one set-based call per batch, exact order-by-order fallback when stock is scarce). Malformed orders and repeated order IDs are refused by every design. After a lost connection the batched writer ends the old server session and resolves each order by its ID, so nothing is reserved twice. Contract tests, an equivalence test of the batch function against the single-order function that compares every row, and a benchmark that verifies the database after every run.
 - **Reference run.** 3.9× more orders per second at 64 concurrent clients (2,947 → 10,960), p99 61.35 → 9.32 ms, CPU per order −86%, WAL per order +12%. Median of 7 paired runs on a 2-vCPU cloud VM with PostgreSQL 16 on the same machine. Open load at 100, 1,000 and 2,000 orders/s, the baseline's pool sizes and one to four batched writers are measured too; CPU is split into client and server sessions, and server activity is sampled from `pg_stat_activity`.
