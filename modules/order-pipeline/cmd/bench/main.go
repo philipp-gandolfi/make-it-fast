@@ -5,7 +5,7 @@
 //	go run ./cmd/bench -profile quick
 //
 // Profiles: verify (seconds, used by CI), quick (about two minutes) and
-// full (seven paired runs per comparison, about fifteen minutes).
+// full (seven paired runs per comparison, about twelve minutes).
 //
 // The server is read from -dsn, else from PGURL. The benchmark works in its
 // own schema, which it creates at the start and drops at the end.
@@ -142,7 +142,21 @@ func main() {
 	dsn := flag.String("dsn", "", "PostgreSQL URL (default: $PGURL, else "+defaultDSN+")")
 	schema := flag.String("schema", "make_it_fast_order_pipeline", "schema the benchmark creates and drops")
 	outDir := flag.String("out", filepath.Join("results", "runs"), "directory for the result files")
+	render := flag.String("summarize", "", "print the summary of an earlier run's JSON file and exit")
 	flag.Parse()
+
+	if *render != "" {
+		raw, err := os.ReadFile(*render)
+		if err != nil {
+			fatalf("%v", err)
+		}
+		var rep report
+		if err := json.Unmarshal(raw, &rep); err != nil {
+			fatalf("%s: %v", *render, err)
+		}
+		fmt.Print(summarize(rep))
+		return
+	}
 
 	p, ok := profiles[*profileName]
 	if !ok {

@@ -22,7 +22,7 @@ var (
 	mP99        = metric{"Latency p99", func(r runResult) float64 { return r.P99Micros }, fmtLatency, false, false}
 	mRoundTrips = metric{"Round trips per order", func(r runResult) float64 { return r.RoundTrips }, fmtDecimal, false, false}
 	mTx         = metric{"Transactions per 1,000 orders", func(r runResult) float64 { return r.TxPer1k }, fmtDecimal, false, false}
-	mOrdersTx   = metric{"Orders per transaction (mean)", func(r runResult) float64 { return r.OrdersPerTx }, fmtDecimal, true, false}
+	mOrdersTx   = metric{"Orders per transaction (mean)", func(r runResult) float64 { return r.OrdersPerTx }, fmtDecimal, true, true}
 	mWALSyncs   = metric{"WAL syncs per 1,000 orders", func(r runResult) float64 { return r.WALSyncsPer1k }, fmtDecimal, false, false}
 	mWALBytes   = metric{"WAL bytes per order", func(r runResult) float64 { return r.WALBytesPerOrd }, fmtCount, false, false}
 	mCPU        = metric{"Machine CPU time per 1,000 orders", func(r runResult) float64 { return r.CPUMsPer1k }, fmtMillis, false, false}
@@ -167,7 +167,7 @@ func fmtDecimal(v float64) string {
 	switch {
 	case v >= 100:
 		return fmtCount(v)
-	case v > 0 && v < 1:
+	case v > 0 && v < 0.95:
 		return fmt.Sprintf("%.2f", v)
 	default:
 		return fmt.Sprintf("%.1f", v)
