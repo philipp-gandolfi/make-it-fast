@@ -53,7 +53,7 @@ Needs Go 1.24 or newer and `make`. The quick run takes about a minute.
 | Module | Architecture change | Status |
 | --- | --- | --- |
 | [Order Log](modules/order-log/README.md) | One fsync per order → group commit | Available |
-| [Order Pipeline](modules/order-pipeline/README.md) | Row-by-row reservations → batched reservations in PostgreSQL: 3.4× orders per second, −84% CPU per order | Available |
+| [Order Pipeline](modules/order-pipeline/README.md) | Row-by-row reservations → batched reservations in PostgreSQL: 3.9× orders per second, −86% CPU per order | Available |
 | Shipment Tracker | Rebuild the status from the full history → read one row from a projection | Planned |
 | Invoice Clock | Full scan on every poll → indexed due queue | Planned |
 
