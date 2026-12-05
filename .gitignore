@@ -1,0 +1,5 @@
+# Log files written during benchmark runs
+.benchdata/
+
+# Local benchmark results; the reference run lives in results/reference/
+modules/*/results/runs/
