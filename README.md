@@ -24,6 +24,10 @@ Run the same workload against two designs. See where the time went, what changed
 
 Median of 7 paired runs on a 2-vCPU cloud VM (Intel Xeon @ 2.10 GHz, Linux 6.18, ext4, Go 1.24.7, fsync p50 118 µs). Every run is read back and checked against the log on disk. [Full results and raw data](modules/order-log/results/reference/full-2026-12-05.md)
 
+[![Open in GitHub Codespaces](https://github.com/codespaces/badge.svg)](https://codespaces.new/philipp-gandolfi/make-it-fast?quickstart=1)
+
+**No install:** open a codespace, wait until the terminal is ready (about two minutes), then run `make bench MODULE=order-log PROFILE=quick`. Absolute numbers depend on the machine. Both designs run on the same one, so the comparison holds. A codespace runs on the free monthly hours of your own GitHub account.
+
 ```bash
 git clone https://github.com/philipp-gandolfi/make-it-fast
 cd make-it-fast

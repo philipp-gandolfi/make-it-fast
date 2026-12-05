@@ -1,0 +1,17 @@
+{
+  "name": "make-it-fast",
+  "image": "mcr.microsoft.com/devcontainers/go:1.26",
+  "postCreateCommand": "command -v make >/dev/null || (sudo apt-get update && sudo apt-get install -y make)",
+  "customizations": {
+    "codespaces": {
+      "openFiles": [
+        "README.md"
+      ]
+    },
+    "vscode": {
+      "extensions": [
+        "golang.go"
+      ]
+    }
+  }
+}
