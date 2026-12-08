@@ -83,7 +83,9 @@ func Encode(dst []byte, o Order, f Format) ([]byte, error) {
 	}
 }
 
-// Decode reads every record from r.
+// Decode reads every record from r. If a trailing record is torn or fails
+// validation, Decode returns the valid prefix decoded so far together with an
+// error wrapping ErrCorrupt so a reader can recover up to the last good record.
 func Decode(r io.Reader, f Format) ([]Order, error) {
 	switch f {
 	case JSON:
@@ -128,7 +130,8 @@ func Decode(r io.Reader, f Format) ([]Order, error) {
 	}
 }
 
-// ReadFile decodes every record in the log file at path.
+// ReadFile decodes every record in the log file at path. On a torn or corrupt
+// tail, it returns the valid prefix and an error wrapping ErrCorrupt.
 func ReadFile(path string, f Format) ([]Order, error) {
 	file, err := os.Open(path)
 	if err != nil {

@@ -210,3 +210,155 @@ func TestAllAckedOrdersOnDisk(t *testing.T) {
 		}
 	}
 }
+
+// failingFile simulates a File that fails Write or Sync after a configured
+// number of successful calls, and tracks whether any I/O occurs after failure.
+type failingFile struct {
+	mu           sync.Mutex
+	disk         []byte
+	writesLeft   int // < 0 means unlimited
+	syncsLeft    int // < 0 means unlimited
+	writeErr     error
+	syncErr      error
+	failed       bool
+	writesAfter  int
+	syncsAfter   int
+	partialWrite []byte // optional bytes written to disk before writeErr is returned
+}
+
+func (f *failingFile) Write(p []byte) (int, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.failed {
+		f.writesAfter++
+		return 0, errors.New("unexpected write after failure")
+	}
+	if f.writesLeft == 0 {
+		f.failed = true
+		if len(f.partialWrite) > 0 {
+			f.disk = append(f.disk, f.partialWrite...)
+		}
+		return len(f.partialWrite), f.writeErr
+	}
+	if f.writesLeft > 0 {
+		f.writesLeft--
+	}
+	f.disk = append(f.disk, p...)
+	return len(p), nil
+}
+
+func (f *failingFile) Sync() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.failed {
+		f.syncsAfter++
+		return errors.New("unexpected sync after failure")
+	}
+	if f.syncsLeft == 0 {
+		f.failed = true
+		return f.syncErr
+	}
+	if f.syncsLeft > 0 {
+		f.syncsLeft--
+	}
+	return nil
+}
+
+func (f *failingFile) Close() error { return nil }
+
+func TestFailClosedOnWriteError(t *testing.T) {
+	wantErr := errors.New("disk write I/O error")
+	for _, d := range designs {
+		for _, f := range formats {
+			t.Run(fmt.Sprintf("%v/%v", d, f), func(t *testing.T) {
+				ff := &failingFile{
+					writesLeft: 1,
+					syncsLeft:  -1,
+					writeErr:   wantErr,
+				}
+				l := New(ff, d, f)
+
+				if err := l.Append(testOrder(1)); err != nil {
+					t.Fatalf("first append failed: %v", err)
+				}
+				if err := l.Append(testOrder(2)); !errors.Is(err, wantErr) {
+					t.Fatalf("second append = %v, want %v", err, wantErr)
+				}
+
+				// Subsequent sequential and concurrent appends must fail closed
+				// with the same error without touching the underlying file.
+				for id := uint64(3); id <= 6; id++ {
+					if err := l.Append(testOrder(id)); !errors.Is(err, wantErr) {
+						t.Fatalf("append %d = %v, want %v", id, err, wantErr)
+					}
+				}
+				var wg sync.WaitGroup
+				for id := uint64(7); id <= 14; id++ {
+					wg.Add(1)
+					go func(id uint64) {
+						defer wg.Done()
+						if err := l.Append(testOrder(id)); !errors.Is(err, wantErr) {
+							t.Errorf("concurrent append %d = %v, want %v", id, err, wantErr)
+						}
+					}(id)
+				}
+				wg.Wait()
+
+				if err := l.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if ff.writesAfter != 0 || ff.syncsAfter != 0 {
+					t.Fatalf("I/O continued after error: writesAfter=%d syncsAfter=%d", ff.writesAfter, ff.syncsAfter)
+				}
+				if st := l.Stats(); st.Records != 1 || st.Syncs != 1 {
+					t.Fatalf("stats = %+v, want Records=1 Syncs=1", st)
+				}
+			})
+		}
+	}
+}
+
+func TestFailClosedOnSyncErrorAndRecoverPrefix(t *testing.T) {
+	wantErr := errors.New("fsync EIO")
+	for _, d := range designs {
+		for _, f := range formats {
+			t.Run(fmt.Sprintf("%v/%v", d, f), func(t *testing.T) {
+				ff := &failingFile{
+					writesLeft: -1,
+					syncsLeft:  1,
+					syncErr:    wantErr,
+				}
+				l := New(ff, d, f)
+
+				if err := l.Append(testOrder(1)); err != nil {
+					t.Fatalf("first append failed: %v", err)
+				}
+				// Order 2 is written to the file buffer, then Sync fails.
+				if err := l.Append(testOrder(2)); !errors.Is(err, wantErr) {
+					t.Fatalf("second append = %v, want %v", err, wantErr)
+				}
+				// Order 3 must fail closed without being appended behind order 2.
+				if err := l.Append(testOrder(3)); !errors.Is(err, wantErr) {
+					t.Fatalf("third append = %v, want %v", err, wantErr)
+				}
+				if err := l.Close(); err != nil {
+					t.Fatal(err)
+				}
+				if ff.writesAfter != 0 || ff.syncsAfter != 0 {
+					t.Fatalf("I/O continued after error: writesAfter=%d syncsAfter=%d", ff.writesAfter, ff.syncsAfter)
+				}
+
+				// Simulate a torn tail left behind by the failed batch and verify
+				// Decode recovers the valid prefix up to the last good record.
+				corruptDisk := append(append([]byte(nil), ff.disk...), []byte(`{"id":999,"torn"`)...)
+				recovered, err := Decode(bytes.NewReader(corruptDisk), f)
+				if !errors.Is(err, ErrCorrupt) {
+					t.Fatalf("Decode err = %v, want ErrCorrupt", err)
+				}
+				if len(recovered) != 2 || recovered[0] != testOrder(1) || recovered[1] != testOrder(2) {
+					t.Fatalf("recovered = %+v, want orders [1, 2]", recovered)
+				}
+			})
+		}
+	}
+}

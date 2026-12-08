@@ -25,6 +25,8 @@ type Stats struct {
 // Log is a durable, append-only order log.
 type Log interface {
 	// Append returns nil only after o has been written and synced to disk.
+	// After the first write or fsync error, the log fails closed and every
+	// subsequent Append returns that error until the log is reopened.
 	Append(o Order) error
 	// Close closes the file. Call it only after every Append has returned.
 	Close() error
@@ -82,19 +84,25 @@ type syncEachLog struct {
 	format Format
 	buf    []byte
 	stats  Stats
+	err    error
 }
 
 func (l *syncEachLog) Append(o Order) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.err != nil {
+		return l.err
+	}
 	var err error
 	if l.buf, err = Encode(l.buf[:0], o, l.format); err != nil {
 		return err
 	}
 	if _, err := l.file.Write(l.buf); err != nil {
+		l.err = err
 		return err
 	}
 	if err := l.file.Sync(); err != nil {
+		l.err = err
 		return err
 	}
 	l.stats.Records++
@@ -158,6 +166,7 @@ func (g *groupLog) writer() {
 	defer close(g.stopped)
 	batch := make([]*request, 0, g.maxBatch)
 	var buf []byte
+	var stickyErr error
 	for first := range g.queue {
 		batch = append(batch[:0], first)
 	collect:
@@ -172,6 +181,12 @@ func (g *groupLog) writer() {
 				break collect
 			}
 		}
+		if stickyErr != nil {
+			for _, r := range batch {
+				r.done <- stickyErr
+			}
+			continue
+		}
 		buf = buf[:0]
 		var err error
 		for _, r := range batch {
@@ -180,10 +195,14 @@ func (g *groupLog) writer() {
 			}
 		}
 		if err == nil {
-			_, err = g.file.Write(buf)
+			if _, err = g.file.Write(buf); err != nil {
+				stickyErr = err
+			}
 		}
 		if err == nil {
-			err = g.file.Sync()
+			if err = g.file.Sync(); err != nil {
+				stickyErr = err
+			}
 		}
 		if err == nil {
 			g.stats.Records += int64(len(batch))
