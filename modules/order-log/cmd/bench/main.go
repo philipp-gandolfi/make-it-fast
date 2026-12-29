@@ -119,15 +119,30 @@ type report struct {
 	Runs        []runResult  `json:"runs"`
 }
 
+func selectProfile(name string, clients int) (profile, error) {
+	p, ok := profiles[name]
+	if !ok {
+		return profile{}, fmt.Errorf("unknown profile %q (use verify, quick or full)", name)
+	}
+	if clients < 0 {
+		return profile{}, fmt.Errorf("-clients must be non-negative")
+	}
+	if clients > 0 {
+		p.Clients = clients
+	}
+	return p, nil
+}
+
 func main() {
 	profileName := flag.String("profile", "quick", "verify, quick or full")
+	clients := flag.Int("clients", 0, "concurrent clients for saturated runs (0 keeps the profile default)")
 	dataDir := flag.String("dir", ".benchdata", "directory for the log files (use a real disk, not tmpfs)")
 	outDir := flag.String("out", filepath.Join("results", "runs"), "directory for the result files")
 	flag.Parse()
 
-	p, ok := profiles[*profileName]
-	if !ok {
-		fatalf("unknown profile %q (use verify, quick or full)", *profileName)
+	p, err := selectProfile(*profileName, *clients)
+	if err != nil {
+		fatalf("%v", err)
 	}
 	for _, d := range []string{*dataDir, *outDir} {
 		if err := os.MkdirAll(d, 0o755); err != nil {

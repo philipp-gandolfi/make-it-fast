@@ -76,6 +76,11 @@ make bench  MODULE=order-log PROFILE=quick   # about a minute
 make bench  MODULE=order-log PROFILE=full    # about eight minutes, as in the reference run
 ```
 
+To change the number of concurrent clients in both saturated comparisons, run
+`go run ./cmd/bench -profile quick -clients 8` from `modules/order-log`.
+Omit `-clients` or pass `0` to keep the profile default (16 for verify, 64 for quick
+and full). The light-load rate stays the same.
+
 To measure a specific disk:
 
 ```bash
